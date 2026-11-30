@@ -40,4 +40,6 @@ class Grader(Protocol):
     model: str
 
     async def grade(self, rubric: Rubric, question: Question, exam_text: str, answer_text: str, *,
-                    budget=None) -> GraderResult: ...
+                    budget=None, anchors=None) -> GraderResult: ...
+    # `anchors` (engine API 2): graded examples, essay_grader.anchors.GradedAnchor. Callers pass it only when there are some, so a grader
+    # written for API 1 (no `anchors` keyword) still works for every run without anchors.

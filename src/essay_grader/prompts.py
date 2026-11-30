@@ -14,10 +14,17 @@ _DELIM_RE = re.compile(r"<(\s*/?\s*)(" + "|".join(DELIMITER_TAGS) + r")(?![A-Za-
 ZWSP = "\u200b"
 
 
-def neutralize(text: str) -> str:
+def neutralize(text: str, extra: tuple[str, ...] = ()) -> str:
     """Defuse delimiter tags inside untrusted text: `</student_answer>` becomes `<ZWSP/student_answer>` (reads the same to a
-    person, no longer closes the tag for the model). Idempotent. Evidence quoting still works: quote validation ignores ZWSP."""
-    return _DELIM_RE.sub(lambda m: "<" + ZWSP + m.group(1) + m.group(2), text or "")
+    person, no longer closes the tag for the model). Idempotent. Evidence quoting still works: quote validation ignores ZWSP.
+
+    `extra`: more tag names to defuse as well (the graded examples' tags, `anchors.ANCHOR_TAGS`, only when a prompt carries anchors:
+    without anchors the output is exactly what it always was)."""
+    out = _DELIM_RE.sub(lambda m: "<" + ZWSP + m.group(1) + m.group(2), text or "")
+    if extra:
+        rx = re.compile(r"<(\s*/?\s*)(" + "|".join(re.escape(t) for t in extra) + r")(?![A-Za-z0-9_])", re.IGNORECASE)
+        out = rx.sub(lambda m: "<" + ZWSP + m.group(1) + m.group(2), out)
+    return out
 
 
 def _attr(value: object) -> str:

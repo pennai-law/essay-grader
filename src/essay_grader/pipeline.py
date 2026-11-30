@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import __version__
 from .agreement import AgreementConfig, evaluate, run_stats
+from .anchors import API_VERSION as ANCHORS_API, AnchorConfig, GradedAnchor, anchors_hash, render_hash, select_anchors
 from .budget import Budget, BudgetExceeded
 from .graders.base import Grader, GraderResult
 from .ingest import Answer, apply_length_policy
@@ -60,8 +61,11 @@ def _complete(rec: dict, grader_names: list[str]) -> bool:
     return all(n in res and not res[n].get("error") for n in grader_names)
 
 
-async def _safe_grade(g: Grader, rubric: Rubric, qid: str, exam: str, text: str, budget: Budget) -> GraderResult:
+async def _safe_grade(g: Grader, rubric: Rubric, qid: str, exam: str, text: str, budget: Budget,
+                      anchors: list[GradedAnchor] | None = None) -> GraderResult:
     try:
+        if anchors:   # only then: a grader written before graded examples existed never sees the keyword
+            return await g.grade(rubric, rubric.question(qid), exam, text, budget=budget, anchors=anchors)
         return await g.grade(rubric, rubric.question(qid), exam, text, budget=budget)
     except BudgetExceeded:
         raise  # not a grader error: the pipeline stops cleanly and the answer stays pending
@@ -83,42 +87,63 @@ async def _citations(text: str, cfg: GradeConfig):
         return f"{type(e).__name__}: {e}"[:300]
 
 
-def _check_metadata(path: Path, rubric: Rubric, graders: list[Grader], cfg: GradeConfig) -> dict | None:
+def _check_metadata(path: Path, rubric: Rubric, graders: list[Grader], cfg: GradeConfig,
+                    anchors_sha: str | None = None) -> dict | None:
     if not path.exists():
         return None
     old = json.loads(path.read_text(encoding="utf-8"))
     # `requested_model` is what the caller asked for; `model` is what was actually used (after any budget downgrade)
     same = (old["rubric"]["hash"] == rubric.content_hash and old["seed"] == cfg.seed
-            and [(g["name"], g.get("requested_model", g["model"])) for g in old["graders"]] == [(g.name, g.model) for g in graders])
+            and [(g["name"], g.get("requested_model", g["model"])) for g in old["graders"]] == [(g.name, g.model) for g in graders]
+            and (old.get("anchors") or {}).get("hash") == anchors_sha)
     if not same:
-        raise RuntimeError(f"run {cfg.run_id} exists with different rubric/seed/graders/models; use a new --run-id")
+        raise RuntimeError(f"run {cfg.run_id} exists with different rubric/seed/graders/models/anchors; use a new --run-id")
     return old
 
 
 def _estimate_pending(graders: list[Grader], rubric: Rubric, exam_text: str, pending: list[tuple[int, Answer]],
-                      worst_case: bool = False) -> float:
+                      worst_case: bool = False, chosen: dict[str, list[GradedAnchor]] | None = None) -> float:
     total = 0.0
     for _, a in pending:
         text, _info = apply_length_policy(a.text, rubric.policies.length_policy)
+        anchors = (chosen or {}).get(a.question_id)
         for g in graders:
             est = getattr(g, "estimate_cost", None)
             if est is not None:
-                total += est(rubric, rubric.question(a.question_id), exam_text, text, worst_case=worst_case)
+                if anchors:
+                    total += est(rubric, rubric.question(a.question_id), exam_text, text, worst_case=worst_case, anchors=anchors)
+                else:
+                    total += est(rubric, rubric.question(a.question_id), exam_text, text, worst_case=worst_case)
     return total
 
 
+def choose_anchors(rubric: Rubric, anchors: list[GradedAnchor] | None, cfg: AnchorConfig | None = None) -> dict[str, list[GradedAnchor]]:
+    """question id -> the graded examples every answer to that question is shown (one choice per run, so every answer sees the same)."""
+    if not anchors:
+        return {}
+    return {q.id: sel.chosen for q in rubric.questions if (sel := select_anchors(q, anchors, cfg)).chosen}
+
+
 async def run_pipeline(rubric: Rubric, exam_text: str, answers: list[Answer], graders: list[Grader],
-                       cfg: GradeConfig, *, budget: Budget | None = None) -> Path:
+                       cfg: GradeConfig, *, budget: Budget | None = None, anchors: list[GradedAnchor] | None = None,
+                       anchor_cfg: AnchorConfig | None = None) -> Path:
     """Grade with a locked rubric. With a `budget`: estimate the whole run first (auto-downgrading Claude Opus -> Sonnet
     if needed, else raising BudgetExceeded), and stop cleanly mid-run when the budget is exhausted; re-running with the
-    same run id resumes. Every degradation is recorded in run_metadata.json."""
+    same run id resumes. Every degradation is recorded in run_metadata.json.
+
+    `anchors` (engine API 2): graded examples (essay_grader.anchors). The few most useful per question are chosen ONCE for the run and
+    shown to every grader for every answer to that question; each result record gets `anchors_seen` (the chosen ids) and the metadata an
+    `anchors` entry (hash, ids per question). Without anchors, every prompt, record and metadata file is exactly what it was before."""
     rubric.require_locked()
     if not graders:
         raise ValueError("at least one grader required")
     budget = budget if budget is not None else Budget.unlimited()
     run_dir = cfg.run_dir
     results_path = run_dir / "results.jsonl"
-    old_meta = _check_metadata(run_dir / "run_metadata.json", rubric, graders, cfg)
+    anchors = list(anchors) if anchors else None
+    chosen = choose_anchors(rubric, anchors, anchor_cfg)
+    asha = anchors_hash(anchors)
+    old_meta = _check_metadata(run_dir / "run_metadata.json", rubric, graders, cfg, asha)
     requested = {g.name: g.model for g in graders}
     degradations: list[dict] = list(old_meta.get("degradations", [])) if old_meta else []
     if old_meta:  # resume with the models actually used so far: one run, one model per grader
@@ -138,11 +163,11 @@ async def run_pipeline(rubric: Rubric, exam_text: str, answers: list[Answer], gr
                if (a.student_id, a.question_id) not in done or not _complete(done[(a.student_id, a.question_id)], names)]
 
     # full pre-run estimate; auto-downgrade Claude Opus -> Sonnet, else refuse (no prompt)
-    estimate = _estimate_pending(graders, rubric, exam_text, pending)
+    estimate = _estimate_pending(graders, rubric, exam_text, pending, chosen=chosen)
     if estimate > budget.remaining() + 1e-12:
         swapped = [g.with_model(SONNET_MODEL) if g.name == "claude" and g.model == DEFAULT_CLAUDE_MODEL and hasattr(g, "with_model") else g
                    for g in graders]
-        new_estimate = _estimate_pending(swapped, rubric, exam_text, pending)
+        new_estimate = _estimate_pending(swapped, rubric, exam_text, pending, chosen=chosen)
         downgraded = swapped != graders
         if downgraded:
             graders = swapped
@@ -168,10 +193,11 @@ async def run_pipeline(rubric: Rubric, exam_text: str, answers: list[Answer], gr
                 return
             # length policy is deterministic and applied BEFORE graders; graders never see the student id
             text, info = apply_length_policy(a.text, rubric.policies.length_policy)
-            if not budget.can_afford(_estimate_pending(graders, rubric, exam_text, [(idx, a)], worst_case=True)):
+            if not budget.can_afford(_estimate_pending(graders, rubric, exam_text, [(idx, a)], worst_case=True, chosen=chosen)):
                 stopped.set()
                 return
-            rs = await asyncio.gather(*(_safe_grade(g, rubric, a.question_id, exam_text, text, budget) for g in graders),
+            seen = chosen.get(a.question_id) or []
+            rs = await asyncio.gather(*(_safe_grade(g, rubric, a.question_id, exam_text, text, budget, seen) for g in graders),
                                       return_exceptions=True)
             if any(isinstance(r, BudgetExceeded) for r in rs):
                 stopped.set()  # nothing is recorded for this answer; it stays pending for the resume
@@ -197,6 +223,8 @@ async def run_pipeline(rubric: Rubric, exam_text: str, answers: list[Answer], gr
                    "length_deduction": info["deduction"], "warnings": a.warnings,
                    "calibration_sample": a.student_id in calib,
                    "results": {n: r.model_dump() for n, r in results.items()}, **ev}
+            if anchors is not None:
+                rec["anchors_seen"] = [x.id for x in seen]
             if citation_report is not None:
                 rec["citations"] = citation_report.to_dict()
             elif cite_error:
@@ -218,7 +246,10 @@ async def run_pipeline(rubric: Rubric, exam_text: str, answers: list[Answer], gr
     finished = {(r["student_id"], r["question_id"]) for r in records if _complete(r, names)}
     remaining = sum(1 for a in answers if (a.student_id, a.question_id) not in finished)
     _write_metadata(run_dir / "run_metadata.json", rubric, graders, cfg, records, started, requested=requested,
-                    degradations=degradations, budget=budget, stopped=stopped.is_set(), remaining=remaining)
+                    degradations=degradations, budget=budget, stopped=stopped.is_set(), remaining=remaining,
+                    anchors=None if anchors is None else {"api_version": ANCHORS_API, "hash": asha, "count": len(anchors),
+                                                          "by_question": {q: [x.id for x in v] for q, v in chosen.items()},
+                                                          "template_hash": render_hash()})
     return run_dir
 
 
@@ -290,7 +321,7 @@ def _report_md(rubric: Rubric, records: list[dict], stats: list[dict], cfg: Grad
 
 def _write_metadata(path: Path, rubric: Rubric, graders: list[Grader], cfg: GradeConfig, records: list[dict],
                     started: str, *, requested: dict[str, str], degradations: list[dict], budget: Budget, stopped: bool,
-                    remaining: int) -> None:
+                    remaining: int, anchors: dict | None = None) -> None:
     usage: dict[tuple[str, str], Usage] = {}
     served: dict[str, set[str]] = {g.name: set() for g in graders}
     for r in records:
@@ -319,4 +350,6 @@ def _write_metadata(path: Path, rubric: Rubric, graders: list[Grader], cfg: Grad
                   for (n, m), u in sorted(usage.items())],
         "cost_note": "Estimated from llm.PRICE_PER_MTOK (Anthropic pricing as of Oct 2026); verify against billing. `budget` covers this invocation only.",
     }
+    if anchors is not None:
+        meta["anchors"] = anchors
     path.write_text(json.dumps(meta, indent=2), encoding="utf-8")

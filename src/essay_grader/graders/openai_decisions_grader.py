@@ -11,6 +11,7 @@ import inspect
 import os
 from typing import Any, Awaitable, Callable
 
+from ..anchors import AnchorConfig, GradedAnchor, render_decisions, select_anchors
 from ..llm import Usage, estimate_cost, with_retries
 from ..rubric import Criterion, Question, Rubric
 from .base import CriterionGrade, GraderResult
@@ -47,7 +48,9 @@ def _context_text(rubric: Rubric, exam_text: str) -> str:
 
 
 def build_request(rubric: Rubric, question: Question, answer_text: str, model: str = DEFAULT_DECISIONS_MODEL,
-                  exam_text: str = "") -> dict:
+                  exam_text: str = "", anchors: list[GradedAnchor] | None = None) -> dict:
+    """`anchors`: the graded examples ALREADY chosen for this question (`select_anchors`); they go in their own input part between the
+    context and the student answer, which stays the last part. None or [] gives exactly the request this function always built."""
     questions: list[dict[str, Any]] = []
     for c in question.criteria:
         q: dict[str, Any] = {"name": c.id, "instructions": _criterion_text(c)}
@@ -61,12 +64,13 @@ def build_request(rubric: Rubric, question: Question, answer_text: str, model: s
             q["levels"] = [{"label": f"{a.value:g}", "description": a.descriptor}  # label = anchor value
                            for a in _sorted_anchors(c)]
         questions.append(q)
+    content = [{"type": "input_text", "text": _context_text(rubric, exam_text)}]
+    if anchors:
+        content.append({"type": "input_text", "text": render_decisions(question, anchors)})
+    content.append({"type": "input_text", "text": "STUDENT ANSWER:\n" + answer_text})
     return {
         "model": model,
-        "input": [{"role": "user", "content": [
-            {"type": "input_text", "text": _context_text(rubric, exam_text)},
-            {"type": "input_text", "text": "STUDENT ANSWER:\n" + answer_text},
-        ]}],
+        "input": [{"role": "user", "content": content}],
         "questions": questions,
     }
 
@@ -166,22 +170,28 @@ class OpenAIDecisionsGrader:
     name = "openai"
 
     def __init__(self, transport: Transport | None = None, *, model: str = DEFAULT_DECISIONS_MODEL,
-                 threshold: float = 0.5, retry_delay: float = 1.0, attempts: int = 4, allow_draft: bool = False):
+                 threshold: float = 0.5, retry_delay: float = 1.0, attempts: int = 4, allow_draft: bool = False,
+                 anchor_cfg: AnchorConfig | None = None):
         self.transport = transport or default_transport()
+        self.anchor_cfg = anchor_cfg or AnchorConfig()
         self.allow_draft = allow_draft  # hardening stress-grades a DRAFT rubric
         self.model, self.threshold = model, threshold
         self.retry_delay, self.attempts = retry_delay, attempts
 
+    def chosen_anchors(self, question: Question, anchors: list[GradedAnchor] | None) -> list[GradedAnchor]:
+        return select_anchors(question, anchors, self.anchor_cfg).chosen if anchors else []
+
     def estimate_cost(self, rubric: Rubric, question: Question, exam_text: str, answer_text: str, *,
-                      worst_case: bool = False) -> float:
-        body = build_request(rubric, question, answer_text, self.model, exam_text)
+                      worst_case: bool = False, anchors: list[GradedAnchor] | None = None) -> float:
+        body = build_request(rubric, question, answer_text, self.model, exam_text, self.chosen_anchors(question, anchors))
         return estimate_cost(self.model, len(str(body)), 0)
 
     async def grade(self, rubric: Rubric, question: Question, exam_text: str, answer_text: str, *,
-                    budget=None) -> GraderResult:
+                    budget=None, anchors: list[GradedAnchor] | None = None) -> GraderResult:
         if not self.allow_draft:
             rubric.require_locked()
-        body = build_request(rubric, question, answer_text, self.model, exam_text)  # ONE request per answer per question
+        body = build_request(rubric, question, answer_text, self.model, exam_text,
+                             self.chosen_anchors(question, anchors))  # ONE request per answer per question
 
         async def once() -> GraderResult:
             resp = await self.transport("/decisions", body)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "essay-grader"
-version = "0.1.0"
+version = "0.2.0"
 description = "Rubric-locked, dual-grader (Claude + OpenAI Decisions) essay exam grading pipeline with human review."
 readme = "README.md"
 requires-python = ">=3.11"
