@@ -19,7 +19,9 @@ Tulio ([VERIFY: full attribution])
 3. Optionally **calibrates** on a small anonymized sample; it emits a questionnaire in the same format, answered once and re-locked.
 4. **Grades** every answer with two independent graders (Claude and OpenAI Decisions), in randomized order, with a
    deterministic length policy applied first.
-5. **Flags** disagreement, unverifiable evidence quotes, and low confidence; those answers go to a human review queue.
+5. Optionally shows both graders a few **graded examples** ("anchors": answers the professor already scored, as data) so they learn the
+   professor's standard; without them nothing changes. See [docs/GRADER.md](docs/GRADER.md), "Graded examples".
+6. **Flags** disagreement, unverifiable evidence quotes, and low confidence; those answers go to a human review queue.
 
 ## Workflow
 

@@ -5,6 +5,7 @@ import re
 
 from pydantic import BaseModel, Field
 
+from ..anchors import ANCHOR_TAGS, AnchorConfig, GradedAnchor, render_claude, select_anchors
 from ..llm import StructuredLLM, estimate_cost, with_retries
 from ..prompts import GRADER_SYSTEM, GRADER_USER, neutralize, render_question
 from ..rubric import Question, Rubric
@@ -74,8 +75,9 @@ class ClaudeGrader:
     name = "claude"
 
     def __init__(self, llm: StructuredLLM, *, allow_draft: bool = False, retry_delay: float = 1.0,
-                 purpose: str = "grade-claude"):
+                 purpose: str = "grade-claude", anchor_cfg: AnchorConfig | None = None):
         self.llm, self.allow_draft, self.retry_delay, self.purpose = llm, allow_draft, retry_delay, purpose
+        self.anchor_cfg = anchor_cfg or AnchorConfig()
 
     @property
     def model(self) -> str:
@@ -83,25 +85,39 @@ class ClaudeGrader:
 
     def with_model(self, model: str) -> "ClaudeGrader":
         return ClaudeGrader(self.llm.with_model(model), allow_draft=self.allow_draft, retry_delay=self.retry_delay,
-                            purpose=self.purpose)
+                            purpose=self.purpose, anchor_cfg=self.anchor_cfg)
 
-    def _prompts(self, rubric: Rubric, question: Question, exam_text: str, answer_text: str) -> tuple[str, str]:
-        prefix = GRADER_SYSTEM.format(exam=neutralize(exam_text), question_id=question.id, rubric=render_question(rubric, question))
-        return prefix, GRADER_USER.format(answer=neutralize(answer_text))
+    def chosen_anchors(self, question: Question, anchors: list[GradedAnchor] | None) -> list[GradedAnchor]:
+        """The anchors this grader shows for `question` (essay_grader.anchors.select_anchors; [] when none are given)."""
+        return select_anchors(question, anchors, self.anchor_cfg).chosen if anchors else []
+
+    def _prompts(self, rubric: Rubric, question: Question, exam_text: str, answer_text: str,
+                 anchors: list[GradedAnchor] | None = None) -> tuple[str, str]:
+        chosen = self.chosen_anchors(question, anchors)
+        if not chosen:   # the prompt is exactly what it was before graded examples existed (tested byte for byte)
+            prefix = GRADER_SYSTEM.format(exam=neutralize(exam_text), question_id=question.id, rubric=render_question(rubric, question))
+            return prefix, GRADER_USER.format(answer=neutralize(answer_text))
+        # with graded examples every untrusted text is also defused against the examples' own tags (no faked or closed example block)
+        prefix = GRADER_SYSTEM.format(exam=neutralize(exam_text, ANCHOR_TAGS), question_id=question.id,
+                                      rubric=neutralize(render_question(rubric, question), ANCHOR_TAGS))
+        return prefix + render_claude(question, chosen), GRADER_USER.format(answer=neutralize(answer_text, ANCHOR_TAGS))
 
     def estimate_cost(self, rubric: Rubric, question: Question, exam_text: str, answer_text: str, *,
-                      worst_case: bool = False) -> float:
+                      worst_case: bool = False, anchors: list[GradedAnchor] | None = None) -> float:
         """USD for one answer: input chars/4 plus typical (or, if worst_case, max) output tokens."""
-        prefix, user = self._prompts(rubric, question, exam_text, answer_text)
+        prefix, user = self._prompts(rubric, question, exam_text, answer_text, anchors)
         return estimate_cost(self.model, len(prefix) + len(user),
                              grade_max_tokens(question) if worst_case else expected_grade_tokens(question))
 
     async def grade(self, rubric: Rubric, question: Question, exam_text: str, answer_text: str, *,
-                    budget=None) -> GraderResult:
+                    budget=None, anchors: list[GradedAnchor] | None = None) -> GraderResult:
         if not self.allow_draft:
             rubric.require_locked()
-        prefix, user = self._prompts(rubric, question, exam_text, answer_text)
+        prefix, user = self._prompts(rubric, question, exam_text, answer_text, anchors)
         hint = {"kind": "grade", "question": question.model_dump(), "answer": answer_text}
+        chosen = self.chosen_anchors(question, anchors)
+        if chosen:   # offline fakes read them; a real client ignores the hint
+            hint["anchors"] = [a.model_dump() for a in chosen]
 
         async def once() -> GraderResult:
             # BudgetExceeded propagates to the caller (pipeline stops cleanly); it is not a grader error.

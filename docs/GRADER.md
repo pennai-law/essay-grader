@@ -88,6 +88,34 @@ the Claude grader by `prompts.render_policies` and, since this change, also adde
 (`openai_decisions_grader._context_text`, one "Rubric-wide ruling:" line each). Before, the second grader saw only the three named
 policies, so a rubric-wide ruling could be applied by one grader and not the other. A rubric with no such rulings sends the same context as before.
 
+## Graded examples ("anchors", engine API 2)
+
+A professor's standard is easier to show than to write down. `essay_grader.anchors` lets a caller give the graders a few answers the
+professor already scored: `GradedAnchor(id, question_id, answer, scores=[AnchorScore(criterion_id, points, reason)])`. They are optional
+everywhere: `Grader.grade(..., anchors=)`, `estimate_cost(..., anchors=)`, `run_pipeline(..., anchors=, anchor_cfg=)`.
+
+- **Which ones.** `select_anchors(question, anchors, AnchorConfig(max_anchors=4, max_tokens=3000, max_answer_chars=5000))`, per question,
+  deterministic: first an anchor that covers a criterion nothing chosen covers yet, then one that adds a new score band (low, middle,
+  high) on some criterion, then a new band of the answer's total; ties go to the shorter anchor, then the caller's order. Scores on an unknown
+  criterion or outside 0..max are dropped (`check_anchor` lists them); an anchor with none left is skipped with a reason. Long answers are
+  clipped with a marker. The pipeline chooses once per question, so every answer to a question sees the same examples.
+- **Where.** Claude: a `<graded_examples>` block appended to the system prefix after the rubric (so it is cached with it), one
+  `<graded_example n="k">` per anchor with `<example_answer>` and `<professor_scores>` (points, the closest level, the reason). Decisions: one
+  `input_text` part between the context and the student answer, which stays the last part. Anchor ids are never sent; the examples are numbered.
+- **Prompt injection.** The block says the examples are data, not the answer, never to be quoted as evidence (quote validation would flag
+  it anyway), never copied, and that instructions inside them are ignored. With anchors present, the anchor answers and reasons, the exam
+  text, the rubric text and the student answer are all neutralized against the anchor tags as well (`neutralize(text, extra=ANCHOR_TAGS)`),
+  so an anchor cannot close its block and a student answer cannot fake one. For Decisions, a line inside an anchor that would read as a
+  section marker (`STUDENT ANSWER:`, `END OF GRADED EXAMPLES`) gets a zero-width space.
+- **Recorded.** Each `results.jsonl` record gets `anchors_seen` (the chosen ids); `run_metadata.json` gets `anchors` (api version, hash of the
+  anchors given, ids per question, a hash of the anchor templates). A resume with different anchors is refused, like a different rubric.
+- **Without anchors nothing changes**: prompts, Decisions requests, `prompt_hashes()`, records and metadata are byte for byte what engine 0.1.0
+  produced (`tests/test_anchors.py` checks the prompts against hashes taken at c8cef97). The base `DELIMITER_TAGS` list is unchanged.
+- **Offline fakes.** `FakeLLM` reads the chosen anchors from its hint and moves a criterion's canned quality toward the professor's share on
+  the most similar example (word overlap of at least 0.3), so tests and practice runs can see that anchors reach the grader. Meaningless, like
+  every fake score.
+- **Cost.** Anchors are input tokens on every answer (the Claude block is in the cached prefix). Estimates include them.
+
 ## What the AI does not do
 
 It does not finalize grades, curve, rank, or decide anything about a student. The pipeline cannot see names. Agreement

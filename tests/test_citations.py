@@ -261,3 +261,45 @@ def test_markdown_report_renders():
     md = C.check(MEMO, client=make_client()).to_markdown()
     assert "fabricated_suspect" in md and "999 F.3d 1234" in md and "courtlistener.com/opinion/1/brown" in md
     json.dumps(C.check(MEMO, client=make_client()).to_dict())
+
+
+# ---------- expected authorities: named without a cite ----------
+
+ALICE = "Alice Corp. v. CLS Bank International, 573 U.S. 208 (2014)"
+
+
+def _mention(text, expected):
+    exp = C.parse_expected(expected)
+    return C.match_expected(C.CitationReport(), exp, text)
+
+
+def test_expected_case_named_without_a_cite_is_a_mention_not_missed():
+    """A name (or first party) ending in a period ("Alice Corp.") was never matched: the old rule put a word boundary
+    after the period, which cannot match before a space. Named without a cite = cited via 'mention'."""
+    want = [ALICE, "Diamond v. Chakrabarty, 447 U.S. 303 (1980)"]
+    e = _mention("Under Alice Corp. v. CLS Bank, an abstract idea run on a computer is not enough.", want)
+    assert e.missed == ["Diamond v. Chakrabarty, 447 U.S. 303 (1980)"]
+    assert e.cited == [{"expected": ALICE, "via": "mention", "matched": None}]
+    e = _mention("As Alice Corp. holds, an abstract idea is not patentable.", [ALICE])   # first party alone, at a sentence end too
+    assert [x["via"] for x in e.cited] == ["mention"] and e.missed == []
+    e = _mention("See Alice Corp.", [ALICE])
+    assert e.missed == []
+
+
+def test_expected_case_not_matched_by_a_different_case_with_a_similar_word():
+    for text in ("The claim is abstract; nothing here names the leading case.",
+                 "Malice Corp. v. Smith is a different case.",          # the name inside a longer word
+                 "Alice Corporation v. Smith, a fictional case, is beside the point.",
+                 "Alice says the claim is abstract."):
+        e = _mention(text, [ALICE])
+        assert e.missed == [ALICE], text
+        assert e.cited == [], text
+
+
+def test_expected_full_cite_and_plain_names_unchanged():
+    rep = C.check("Alice Corp. v. CLS Bank Int'l, 573 U.S. 208 (2014).", client=make_client(db={}), expected=[ALICE])
+    assert [x["via"] for x in rep.expected.cited] == ["cite"] and rep.expected.missed == []
+    e = _mention("Miranda v. Arizona is noted; Marbury is not.", ["Miranda v. Arizona", "Marbury v. Madison"])
+    assert [x["expected"] for x in e.cited] == ["Miranda v. Arizona", "Marbury v. Madison"]  # first party, as before
+    e = _mention("Mirandas are read aloud.", ["Miranda v. Arizona"])
+    assert e.missed == ["Miranda v. Arizona"]

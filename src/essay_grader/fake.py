@@ -18,6 +18,32 @@ def quality(answer: str) -> float:
     return _u(answer)
 
 
+def _words(text: str) -> set[str]:
+    return {w for w in "".join(ch.lower() if ch.isalnum() else " " for ch in text or "").split() if len(w) > 2}
+
+
+def anchor_pull(answer: str, anchors: list[dict] | None, criterion: dict, q: float) -> float:
+    """Offline stand-in for "the examples calibrate the reading": the canned quality `q` (0..1) for one criterion moves toward the share
+    the professor gave the most similar graded example on that criterion, by as much as the two texts overlap (word Jaccard; below 0.3
+    nothing moves). Deterministic and meaningless, like every fake score; it lets tests see that anchors reach the grader."""
+    if not anchors:
+        return q
+    mine = _words(answer)
+    best, target = 0.0, None
+    mx = float(criterion.get("max_points") or 0.0) or 1.0
+    for a in anchors:
+        sc = next((s for s in a.get("scores") or [] if s.get("criterion_id") == criterion["id"]), None)
+        if sc is None:
+            continue
+        other = _words(a.get("answer", ""))
+        sim = len(mine & other) / len(mine | other) if (mine | other) else 0.0
+        if sim > best + 1e-12:
+            best, target = sim, max(0.0, min(1.0, float(sc["points"]) / mx))
+    if target is None or best < 0.3:
+        return q
+    return (1 - best) * q + best * target
+
+
 def _first_quote(answer: str) -> list[str]:
     words = answer.split()
     return [" ".join(words[:8])] if words else []
@@ -90,16 +116,17 @@ class FakeLLM(AnthropicLLM):
             q = quality(ans)
             js = []
             for c in h["question"]["criteria"]:
+                qc = anchor_pull(ans, h.get("anchors"), c, q)   # no anchors in the hint: qc == q (unchanged canned output)
                 j = {"criterion_id": c["id"], "evidence": _first_quote(ans), "rationale": "canned fake rationale",
                      "confidence": 0.4 + 0.6 * _u(ans, c["id"])}
                 if c["kind"] == "binary":
-                    j["met"] = q + 0.2 * (_u(ans, c["id"]) - 0.5) > 0.5
+                    j["met"] = qc + 0.2 * (_u(ans, c["id"]) - 0.5) > 0.5
                 elif c["kind"] == "choice":
                     lv = sorted(c["levels"], key=lambda x: x["points"])
-                    j["level"] = lv[round(q * (len(lv) - 1))]["label"]
+                    j["level"] = lv[round(qc * (len(lv) - 1))]["label"]
                 else:
                     s = c["scale"]
-                    j["score"] = round((s["min"] + q * (s["max"] - s["min"])) * 2) / 2
+                    j["score"] = round((s["min"] + qc * (s["max"] - s["min"])) * 2) / 2
                 js.append(j)
             return {"judgments": js}
         if kind == "critique":

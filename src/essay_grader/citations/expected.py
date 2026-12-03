@@ -55,6 +55,12 @@ def _party_words(name: str) -> list[str]:
     return [first] if len(first) >= 3 else []
 
 
+def _said(words: str, text: str, flags: int = 0) -> bool:
+    """`words` appear in `text` as whole words. The boundary is "no letter or digit next to it", not `\\b`: a `\\b` after a
+    name ending in a period ("Alice Corp.") needs a word character next, so it never matched before a space or at the end."""
+    return re.search(r"(?<!\w)" + re.escape(words) + r"(?!\w)", text, flags) is not None
+
+
 def match_expected(report: CitationReport, expected: list[Expected], text: str | None = None,
                    name_threshold: float = 0.75) -> ExpectedResult:
     """cited: via 'cite' (reporter match, incl. parallels and CourtListener's matched cites), 'name' (fuzzy against the
@@ -78,8 +84,7 @@ def match_expected(report: CitationReport, expected: list[Expected], text: str |
                 break
         if hit is None and text and e.names:
             for en in e.names:
-                if re.search(r"\b" + re.escape(en) + r"\b", text, re.I) or any(
-                        re.search(r"\b" + re.escape(p) + r"\b", text) for p in _party_words(en)):
+                if _said(en, text, re.I) or any(_said(p, text) for p in _party_words(en)):
                     hit = (None, "mention")
                     break
         if hit:
