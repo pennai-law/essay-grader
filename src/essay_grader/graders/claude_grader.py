@@ -6,7 +6,7 @@ import re
 from pydantic import BaseModel, Field
 
 from ..anchors import ANCHOR_TAGS, AnchorConfig, GradedAnchor, render_claude, select_anchors
-from ..llm import StructuredLLM, estimate_cost, with_retries
+from ..llm import ResponseTruncated, StructuredLLM, estimate_cost, with_retries
 from ..prompts import GRADER_SYSTEM, GRADER_USER, neutralize, render_question
 from ..rubric import Question, Rubric
 from .base import CriterionGrade, GraderResult
@@ -131,7 +131,9 @@ class ClaudeGrader:
                                 question_id=question.id, grades=self._convert(question, out, answer_text),
                                 usage=res.usage.to_dict())
 
-        return await with_retries(once, attempts=2, base_delay=self.retry_delay, retry_on=(ValueError, KeyError))
+        # A truncated reply is not retried here either: the same prompt hits the same max_tokens and bills again.
+        return await with_retries(once, attempts=2, base_delay=self.retry_delay, retry_on=(ValueError, KeyError),
+                                  no_retry=(ResponseTruncated,))
 
     @staticmethod
     def _convert(question: Question, out: GradeOutput, answer_text: str) -> list[CriterionGrade]:

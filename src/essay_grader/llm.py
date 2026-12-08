@@ -113,6 +113,10 @@ class RequestShapeError(Exception):
     """The request would be rejected by the API (e.g. forced tool_choice). Never retried."""
 
 
+class ResponseTruncated(ValueError):
+    """The reply stopped at `max_tokens`. Never retried: the same request hits the same limit and bills again."""
+
+
 async def with_retries(fn: Callable[[], Awaitable[T]], *, attempts: int = 4, base_delay: float = 1.0,
                        retry_on: tuple[type[BaseException], ...] = (Exception,),
                        no_retry: tuple[type[BaseException], ...] = ()) -> T:
@@ -187,26 +191,38 @@ class AnthropicLLM:
     async def call(self, *, prefix: str, user: str, schema: type[BaseModel], max_tokens: int = 4096,
                    effort: Effort = "high", purpose: str = "", budget: Any | None = None,
                    hint: dict | None = None) -> CallResult:
-        """Raises `BudgetExceeded` (before any API call) if `budget` cannot cover the worst-case cost."""
+        """Raises `BudgetExceeded` (before any API call) if `budget` cannot cover the worst-case cost.
+
+        Every attempt, retries included, reserves its own worst case before it calls the API, so a call can never spend
+        more than the budget allows. A retry that the budget cannot cover raises `BudgetExceeded` instead. A reply
+        truncated at `max_tokens` raises `ResponseTruncated` at once (it is not retried).
+        """
+        from .budget import BudgetExceeded  # budget imports this module
+
         request = self.build_request(prefix=prefix, user=user, schema=schema, max_tokens=max_tokens, effort=effort)
-        reserved = budget.reserve(self.model, len(prefix) + len(user), max_tokens, purpose) if budget else 0.0
+        input_chars = len(prefix) + len(user)
         total = Usage()
         served = self.model
 
         async def once() -> CallResult:
             nonlocal served
-            resp = await self._create(request, hint)
-            usage = _usage_of(resp)
-            total.add(usage)
-            served = getattr(resp, "model", None) or self.model
-            if budget:
-                budget.record(purpose, served if price_for(served) else self.model, usage)
+            reserved = budget.reserve(self.model, input_chars, max_tokens, purpose) if budget else 0.0
+            try:
+                resp = await self._create(request, hint)
+                usage = _usage_of(resp)
+                total.add(usage)
+                served = getattr(resp, "model", None) or self.model
+                if budget:
+                    budget.record(purpose, served if price_for(served) else self.model, usage)
+            finally:
+                if budget:
+                    budget.release(reserved)
             # Refusal check comes BEFORE touching content.
             if getattr(resp, "stop_reason", None) == "refusal":
                 return CallResult(None, usage, served, error="refusal: the model declined to answer (stop_reason=refusal)",
                                   refused=True)
             if getattr(resp, "stop_reason", None) == "max_tokens":
-                raise ValueError("response truncated at max_tokens")
+                raise ResponseTruncated("response truncated at max_tokens")
             text = "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
             try:
                 parsed = schema.model_validate(json.loads(text))
@@ -214,12 +230,8 @@ class AnthropicLLM:
                 raise ValueError(f"structured output failed validation: {e}") from e
             return CallResult(parsed, usage, served)
 
-        try:
-            res = await with_retries(once, attempts=self.attempts, base_delay=self.retry_delay,
-                                     no_retry=(RequestShapeError,))
-        finally:
-            if budget:
-                budget.release(reserved)
+        res = await with_retries(once, attempts=self.attempts, base_delay=self.retry_delay,
+                                 no_retry=(RequestShapeError, ResponseTruncated, BudgetExceeded))
         res.usage = total  # all attempts, including retried ones
         return res
 

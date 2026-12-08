@@ -134,3 +134,51 @@ def test_prices_and_cost_from_usage():
     assert Usage(input_tokens=1_000_000).estimated_cost("gpt-6-luna") == pytest.approx(0.10)
     assert Usage(input_tokens=5).estimated_cost("mystery-model") is None
     assert price_for("claude-opus-5-5-20260101") == PRICE_PER_MTOK["claude-opus-5-5"]
+
+
+# --- budget per attempt (retries never spend past the cap) and no retry of a max_tokens truncation ---------------
+
+def test_truncation_is_not_retried_and_bills_once():
+    from essay_grader.budget import Budget
+    from essay_grader.llm import ResponseTruncated
+
+    llm, m = _llm(_Resp(text='{"judgments": [', stop_reason="max_tokens"))
+    llm.attempts = 4
+    b = Budget(max_usd=5.0)
+    with pytest.raises(ResponseTruncated):
+        _call(llm, max_tokens=400, budget=b)
+    assert len(m.kwargs) == 1 and len(b.ledger) == 1 and b.reserved_usd == 0
+
+
+def test_grader_does_not_retry_truncation_either(locked):
+    llm, m = _llm(_Resp(text='{"judgments": [', stop_reason="max_tokens"))
+    llm.attempts = 4
+    with pytest.raises(ValueError):
+        asyncio.run(ClaudeGrader(llm, retry_delay=0).grade(locked, locked.question("Q1"), "exam", "some answer"))
+    assert len(m.kwargs) == 1
+
+
+def test_each_retry_reserves_so_spend_never_passes_the_cap():
+    from essay_grader.budget import Budget, BudgetExceeded
+
+    # One reply costs $0.004 (1000 in, 200 out on sonnet); one attempt's worst case is about $0.004. The cap covers one
+    # attempt but not two, so the retry after bad JSON must be refused before it calls the API.
+    llm, m = _llm(_Resp(text="not json"))
+    llm.attempts = 4
+    b = Budget(max_usd=0.006)
+    with pytest.raises(BudgetExceeded):
+        _call(llm, max_tokens=400, budget=b)
+    assert len(m.kwargs) == 1
+    assert b.spent_usd <= b.max_usd and b.reserved_usd == 0
+
+
+def test_retries_within_budget_record_every_attempt_and_release_reservations():
+    from essay_grader.budget import Budget
+
+    llm, m = _llm(_Resp(text="not json"))
+    llm.attempts = 3
+    b = Budget(max_usd=1.0)
+    with pytest.raises(ValueError):
+        _call(llm, max_tokens=400, budget=b)
+    assert len(m.kwargs) == 3 and len(b.ledger) == 3 and b.reserved_usd == 0
+    assert b.spent_usd == pytest.approx(3 * 0.004)
