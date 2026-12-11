@@ -28,15 +28,18 @@ T = TypeVar("T")
 
 # USD per million tokens: (input, output, cache read). Anthropic pricing as of Oct 2026; OpenAI Decisions guide for
 # gpt-6-luna (no output or cache charges; regional/long-context multipliers not modeled). A cache-read price of None
-# means "no cache discount" (billed at the input price). Cache writes are billed at ~1.25x input (CACHE_WRITE_FACTOR).
+# means "no cache discount" (billed at the input price). Cache writes are billed at 1.25x input for the 5-minute cache
+# (CACHE_WRITE_FACTOR) and 2x input for the 1-hour cache (CACHE_WRITE_1H_FACTOR).
 # Unknown models report cost as null and are not gated by a Budget.
 PRICE_PER_MTOK: dict[str, tuple[float, float, float | None]] = {
+    "claude-fable-5-2": (8.00, 40.00, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 0.20),
     "claude-sonnet-5-5": (2.00, 10.00, 0.20),
     "claude-haiku-5-5": (0.10, 0.50, None),
     "gpt-6-luna": (0.10, 0.0, None),
 }
 CACHE_WRITE_FACTOR = 1.25
+CACHE_WRITE_1H_FACTOR = 2.0
 
 
 def price_for(model: str) -> tuple[float, float, float | None] | None:
@@ -47,16 +50,29 @@ def price_for(model: str) -> tuple[float, float, float | None] | None:
     return PRICE_PER_MTOK[max(keys, key=len)] if keys else None
 
 
+def cache_write_price(model: str, ttl: str = "5m") -> float | None:
+    """USD per million tokens written to the cache: `ttl` "5m" (the default cache) or "1h". None if the model is unpriced."""
+    price = price_for(model)
+    if price is None:
+        return None
+    if ttl not in ("5m", "1h"):
+        raise ValueError(f"unknown cache ttl {ttl!r} (5m | 1h)")
+    return price[0] * (CACHE_WRITE_1H_FACTOR if ttl == "1h" else CACHE_WRITE_FACTOR)
+
+
 @dataclass
 class Usage:
+    """`cache_write_tokens` is every token written to the cache; `cache_write_1h_tokens` is the part of it written with the
+    1-hour lifetime (billed at the higher rate). The rest is billed at the 5-minute rate."""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     calls: int = 0
+    cache_write_1h_tokens: int = 0
 
     def add(self, other: "Usage") -> None:
-        for f in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "calls"):
+        for f in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "calls", "cache_write_1h_tokens"):
             setattr(self, f, getattr(self, f) + getattr(other, f))
 
     def to_dict(self) -> dict:
@@ -72,9 +88,11 @@ class Usage:
             return None
         pin, pout, pcache = price
         pcache = pin if pcache is None else pcache
+        w1h = min(max(self.cache_write_1h_tokens, 0), self.cache_write_tokens)
         return round(
             (self.input_tokens * pin + self.cache_read_tokens * pcache
-             + self.cache_write_tokens * pin * CACHE_WRITE_FACTOR + self.output_tokens * pout) / 1e6, 6)
+             + (self.cache_write_tokens - w1h) * pin * CACHE_WRITE_FACTOR + w1h * pin * CACHE_WRITE_1H_FACTOR
+             + self.output_tokens * pout) / 1e6, 6)
 
 
 def estimate_cost(model: str, input_chars: int, max_tokens: int) -> float:
@@ -146,7 +164,8 @@ def _usage_of(resp: Any) -> Usage:
         output_tokens=getattr(u, "output_tokens", 0) or 0,
         cache_read_tokens=getattr(u, "cache_read_input_tokens", 0) or 0,
         cache_write_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0,
-        calls=1)
+        calls=1,
+        cache_write_1h_tokens=getattr(getattr(u, "cache_creation", None), "ephemeral_1h_input_tokens", 0) or 0)
 
 
 class AnthropicLLM:

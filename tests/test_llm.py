@@ -134,3 +134,43 @@ def test_prices_and_cost_from_usage():
     assert Usage(input_tokens=1_000_000).estimated_cost("gpt-6-luna") == pytest.approx(0.10)
     assert Usage(input_tokens=5).estimated_cost("mystery-model") is None
     assert price_for("claude-opus-5-5-20260101") == PRICE_PER_MTOK["claude-opus-5-5"]
+
+
+def test_new_top_model_is_priced_and_one_hour_cache_writes_cost_more():
+    from essay_grader.llm import CACHE_WRITE_1H_FACTOR, CACHE_WRITE_FACTOR, cache_write_price
+
+    assert PRICE_PER_MTOK["claude-fable-5-2"] == (8.00, 40.00, 0.20)
+    assert (CACHE_WRITE_FACTOR, CACHE_WRITE_1H_FACTOR) == (1.25, 2.0)
+    assert cache_write_price("claude-fable-5-2") == pytest.approx(10.00)
+    assert cache_write_price("claude-fable-5-2", "1h") == pytest.approx(16.00)
+    assert cache_write_price("claude-opus-5-5", "1h") == pytest.approx(2 * 4.00)
+    assert cache_write_price("mystery-model", "1h") is None
+    with pytest.raises(ValueError):
+        cache_write_price("claude-opus-5-5", "2h")
+    m = 1_000_000
+    u = Usage(input_tokens=m, output_tokens=m, cache_read_tokens=m, cache_write_tokens=m)
+    assert u.estimated_cost("claude-fable-5-2") == pytest.approx(8 + 40 + 0.2 + 10)
+    # the 1-hour part is a subset of cache_write_tokens: half at 1.25x, half at 2x
+    half = Usage(cache_write_tokens=m, cache_write_1h_tokens=m // 2)
+    assert half.estimated_cost("claude-opus-5-5") == pytest.approx(0.5 * 5.0 + 0.5 * 8.0)
+    assert Usage(cache_write_tokens=m, cache_write_1h_tokens=m).estimated_cost("claude-fable-5-2") == pytest.approx(16.0)
+    # never more 1-hour tokens than were written; old records without the field still load
+    assert Usage(cache_write_tokens=m, cache_write_1h_tokens=5 * m).estimated_cost("claude-opus-5-5") == pytest.approx(8.0)
+    assert Usage.from_dict({"input_tokens": 3}).cache_write_1h_tokens == 0
+    total = Usage()
+    total.add(half)
+    total.add(half)
+    assert (total.cache_write_tokens, total.cache_write_1h_tokens) == (2 * m, m)
+
+
+def test_usage_reads_the_one_hour_part_of_a_cache_write():
+    from types import SimpleNamespace as NS
+
+    from essay_grader.llm import _usage_of
+
+    resp = NS(usage=NS(input_tokens=1, output_tokens=2, cache_read_input_tokens=3, cache_creation_input_tokens=10,
+                       cache_creation=NS(ephemeral_5m_input_tokens=4, ephemeral_1h_input_tokens=6)))
+    u = _usage_of(resp)
+    assert (u.cache_write_tokens, u.cache_write_1h_tokens) == (10, 6)
+    old = NS(usage=NS(input_tokens=1, output_tokens=2, cache_read_input_tokens=0, cache_creation_input_tokens=10))
+    assert _usage_of(old).cache_write_1h_tokens == 0
